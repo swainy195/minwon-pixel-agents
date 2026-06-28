@@ -54,6 +54,17 @@ function App() {
     }
   }, []);
 
+  // Expose OfficeState ref in dev for interactive demos and debugging.
+  useEffect(() => {
+    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+    // @ts-ignore
+    if (typeof window !== 'undefined' && import.meta.env && import.meta.env.DEV) {
+      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+      // @ts-ignore
+      window.__officeStateRef = officeStateRef;
+    }
+  }, []);
+
   const editor = useEditorActions(getOfficeState, editorState);
 
   const isEditDirty = useCallback(

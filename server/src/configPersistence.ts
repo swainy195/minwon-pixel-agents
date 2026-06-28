@@ -13,6 +13,17 @@ export interface AdapterSettings {
   hooksInfoShown: boolean;
 }
 
+export interface InternalModelSettings {
+  provider: 'openai-compatible';
+  baseUrl: string;
+  model: string;
+  apiKeyEnv: string;
+  defaultSystemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  toolPermissionMode: 'ask' | 'auto-safe' | 'disabled';
+}
+
 /** All keys in AdapterSettings. Used by adapters to map `pixel-agents.foo` → `foo`. */
 export const ADAPTER_SETTING_KEYS = [
   'soundEnabled',
@@ -32,6 +43,7 @@ export interface PixelAgentsConfig {
   vscode: AdapterSettings;
   standalone: AdapterSettings;
   externalAssetDirectories: string[];
+  internalModel: InternalModelSettings;
 }
 
 const DEFAULT_ADAPTER_SETTINGS: AdapterSettings = {
@@ -39,9 +51,29 @@ const DEFAULT_ADAPTER_SETTINGS: AdapterSettings = {
   lastSeenVersion: '',
   alwaysShowLabels: false,
   watchAllSessions: false,
-  hooksEnabled: true,
+  hooksEnabled: false,
   hooksInfoShown: false,
 };
+
+function defaultInternalModelSettings(): InternalModelSettings {
+  return {
+    provider: 'openai-compatible',
+    baseUrl:
+      process.env['OPENROUTER_BASE_URL'] ??
+      process.env['OPENAI_BASE_URL'] ??
+      'https://openrouter.ai/api/v1',
+    model:
+      process.env['OPENROUTER_MODEL'] ??
+      process.env['OPENAI_MODEL'] ??
+      'google/gemma-4-31b-it',
+    apiKeyEnv: process.env['OPENROUTER_API_KEY'] ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY',
+    defaultSystemPrompt:
+      'You are a helpful coding agent running inside Pixel Agents. Be concise, practical, and explain important actions before taking them.',
+    temperature: 0.2,
+    maxTokens: 4096,
+    toolPermissionMode: 'ask',
+  };
+}
 
 function getConfigFilePath(): string {
   return path.join(os.homedir(), LAYOUT_FILE_DIR, CONFIG_FILE_NAME);
@@ -78,15 +110,57 @@ function parseAdapterSettings(raw: unknown): AdapterSettings {
   };
 }
 
+function parseInternalModelSettings(raw: unknown): InternalModelSettings {
+  const obj =
+    raw && typeof raw === 'object' ? (raw as Partial<InternalModelSettings>) : {};
+  const defaults = defaultInternalModelSettings();
+  const mode =
+    obj.toolPermissionMode === 'ask' ||
+    obj.toolPermissionMode === 'auto-safe' ||
+    obj.toolPermissionMode === 'disabled'
+      ? obj.toolPermissionMode
+      : defaults.toolPermissionMode;
+  return {
+    provider: 'openai-compatible',
+    baseUrl:
+      typeof obj.baseUrl === 'string' && obj.baseUrl.trim()
+        ? obj.baseUrl
+        : defaults.baseUrl,
+    model:
+      typeof obj.model === 'string' && obj.model.trim()
+        ? obj.model
+        : defaults.model,
+    apiKeyEnv:
+      typeof obj.apiKeyEnv === 'string' && obj.apiKeyEnv.trim()
+        ? obj.apiKeyEnv
+        : defaults.apiKeyEnv,
+    defaultSystemPrompt:
+      typeof obj.defaultSystemPrompt === 'string' && obj.defaultSystemPrompt.trim()
+        ? obj.defaultSystemPrompt
+        : defaults.defaultSystemPrompt,
+    temperature:
+      typeof obj.temperature === 'number'
+        ? obj.temperature
+        : defaults.temperature,
+    maxTokens: typeof obj.maxTokens === 'number' ? obj.maxTokens : defaults.maxTokens,
+    toolPermissionMode: mode,
+  };
+}
+
+function defaultConfig(): PixelAgentsConfig {
+  return {
+    vscode: { ...DEFAULT_ADAPTER_SETTINGS },
+    standalone: { ...DEFAULT_ADAPTER_SETTINGS },
+    externalAssetDirectories: [],
+    internalModel: defaultInternalModelSettings(),
+  };
+}
+
 export function readConfig(): PixelAgentsConfig {
   const filePath = getConfigFilePath();
   try {
     if (!fs.existsSync(filePath)) {
-      return {
-        vscode: { ...DEFAULT_ADAPTER_SETTINGS },
-        standalone: { ...DEFAULT_ADAPTER_SETTINGS },
-        externalAssetDirectories: [],
-      };
+      return defaultConfig();
     }
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<PixelAgentsConfig>;
@@ -96,14 +170,11 @@ export function readConfig(): PixelAgentsConfig {
       externalAssetDirectories: Array.isArray(parsed.externalAssetDirectories)
         ? parsed.externalAssetDirectories.filter((d): d is string => typeof d === 'string')
         : [],
+      internalModel: parseInternalModelSettings(parsed.internalModel),
     };
   } catch (err) {
     console.error('[Pixel Agents] Failed to read config file:', err);
-    return {
-      vscode: { ...DEFAULT_ADAPTER_SETTINGS },
-      standalone: { ...DEFAULT_ADAPTER_SETTINGS },
-      externalAssetDirectories: [],
-    };
+    return defaultConfig();
   }
 }
 

@@ -10,7 +10,16 @@ import type { AgentStateStore } from './agentStateStore.js';
 import type { AssetCache, SetHooksEnabledSideEffect } from './clientMessageHandler.js';
 import { handleClientMessage } from './clientMessageHandler.js';
 import { HOOK_API_PREFIX, MAX_HOOK_BODY_SIZE } from './constants.js';
+import type { InternalAgentEngine } from './internal/agentEngine.js';
 import type { AgentState } from './types.js';
+
+interface WebSocketLike {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  on(event: 'message', listener: (data: Buffer | string) => void): void;
+  on(event: 'close', listener: () => void): void;
+}
 
 /** Options for creating the HTTP + WebSocket server. */
 export interface HttpServerOptions {
@@ -26,6 +35,8 @@ export interface HttpServerOptions {
   store: AgentStateStore;
   /** Shared agent lifecycle core (for toggle side effects + standalone restore). Optional in embedded mode. */
   runtime?: AgentRuntime;
+  /** Internal API-driven agent engine. Standalone uses this for + Agent without Claude. */
+  internalEngine?: InternalAgentEngine;
   /** Path to SPA dist directory for static serving (standalone only) */
   staticDir?: string;
   /** Cached assets loaded at startup (standalone only) */
@@ -66,7 +77,7 @@ export async function createHttpServer(options: HttpServerOptions): Promise<Http
       prefix: '/',
     });
     // HTML5 history fallback: serve index.html for unmatched routes
-    app.setNotFoundHandler((_req, reply) => {
+    app.setNotFoundHandler((_req: FastifyRequest, reply: FastifyReply) => {
       reply.sendFile('index.html');
     });
   }
@@ -116,7 +127,7 @@ function registerHookRoute(app: FastifyInstance, options: HttpServerOptions): vo
         },
       },
     },
-    async (request, reply) => {
+    async (request: FastifyRequest<{ Params: { providerId: string }; Body: Record<string, unknown> }>, reply: FastifyReply) => {
       const { providerId } = request.params;
       const event = request.body;
 
@@ -132,7 +143,7 @@ function registerHookRoute(app: FastifyInstance, options: HttpServerOptions): vo
 // ── WebSocket ──────────────────────────────────────────────────
 
 function registerWebSocketRoute(app: FastifyInstance, options: HttpServerOptions): void {
-  app.get('/ws', { websocket: true }, (socket, request) => {
+  app.get('/ws', { websocket: true }, (socket: WebSocketLike, request: FastifyRequest) => {
     // In standalone mode (not embedded), skip auth for WebSocket connections.
     // The server binds to 127.0.0.1, so only local clients can connect.
     // In embedded mode (VS Code), require Bearer token for security.
@@ -186,6 +197,7 @@ function registerWebSocketRoute(app: FastifyInstance, options: HttpServerOptions
         handleClientMessage(msg, (m) => safeSend(socket, m), {
           store,
           runtime: options.runtime,
+          internalEngine: options.internalEngine,
           cache: options.assetCache ?? null,
           onSetHooksEnabled: options.onSetHooksEnabled,
         });

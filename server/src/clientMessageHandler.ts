@@ -2,6 +2,8 @@ import type { AgentRuntime } from './agentRuntime.js';
 import type { AgentStateStore } from './agentStateStore.js';
 import type { LoadedAssets, LoadedCharacterSprites, LoadedPetSprites } from './assetLoader.js';
 import { readConfig, writeConfig } from './configPersistence.js';
+import type { InternalAgentEngine } from './internal/agentEngine.js';
+import { INTERNAL_READING_TOOLS, INTERNAL_SUBAGENT_TOOLS } from './internal/agentEngine.js';
 import { readLayoutFromFile, writeLayoutToFile } from './layoutPersistence.js';
 import { claudeProvider } from './providers/index.js';
 
@@ -23,6 +25,7 @@ export interface AssetCache {
 export interface ClientMessageContext {
   store: AgentStateStore;
   runtime?: AgentRuntime;
+  internalEngine?: InternalAgentEngine;
   cache: AssetCache | null;
   /** Install/uninstall hooks side effect. Needs server url+token known only to cli.ts. */
   onSetHooksEnabled?: SetHooksEnabledSideEffect;
@@ -101,6 +104,18 @@ export function handleClientMessage(
       adapter?.setSetting(KEY_HOOKS_INFO_SHOWN, true);
       break;
 
+    case 'launchAgent':
+      if (ctx.internalEngine) {
+        ctx.internalEngine.createAgent(msg.folderPath as string | undefined);
+      }
+      break;
+
+    case 'closeAgent':
+      if (ctx.internalEngine && typeof msg.id === 'number') {
+        ctx.internalEngine.stopAgent(msg.id);
+      }
+      break;
+
     case 'addExternalAssetDirectory': {
       const newPath = msg.path as string | undefined;
       if (!newPath) break;
@@ -137,8 +152,10 @@ function handleWebviewReady(send: WsSend, ctx: ClientMessageContext): void {
   // 1. Provider capabilities (must arrive before any agent messages)
   send({
     type: 'providerCapabilities',
-    readingTools: [...claudeProvider.readingTools],
-    subagentToolNames: [...claudeProvider.subagentToolNames],
+    readingTools: [...new Set([...claudeProvider.readingTools, ...INTERNAL_READING_TOOLS])],
+    subagentToolNames: [
+      ...new Set([...claudeProvider.subagentToolNames, ...INTERNAL_SUBAGENT_TOOLS]),
+    ],
   });
 
   // 2. Assets (from server cache, loaded at startup via pngjs)

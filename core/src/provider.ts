@@ -62,6 +62,29 @@ export type AgentEvent =
     }
   | { kind: 'sessionEnd'; reason?: string };
 
+// -- API-backed model provider (internal agents) ----------------------------
+
+export interface ModelProviderConfig {
+  readonly provider: 'openai-compatible';
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKeyEnv: string;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+}
+
+export interface InternalAgentConfig {
+  readonly providerId: string;
+  readonly systemPrompt: string;
+  readonly model: ModelProviderConfig;
+  readonly toolPermissionMode: 'ask' | 'auto-safe' | 'disabled';
+}
+
+export interface ModelProvider {
+  readonly id: string;
+  readonly displayName: string;
+}
+
 // ── Hook-based Provider (CLIs with hooks APIs) ────────────────
 
 export interface HookProvider {
