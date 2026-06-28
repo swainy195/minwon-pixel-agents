@@ -4,7 +4,6 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
-import { AgentRuntime } from '../../server/src/agentRuntime.js';
 import { AgentStateStore } from '../../server/src/agentStateStore.js';
 import type {
   LoadedAssets,
@@ -29,26 +28,30 @@ import {
   sendPetSpritesToWebview,
   sendWallTilesToWebview,
 } from '../../server/src/assetLoader.js';
-import { readConfig, writeConfig } from '../../server/src/configPersistence.js';
-import { setTerminalAdapter } from '../../server/src/fileWatcher.js';
+import {
+  configureOpenRouterInternalModelDefaults,
+  readConfig,
+  writeConfig,
+} from '../../server/src/configPersistence.js';
+import { loadDotEnv } from '../../server/src/envLoader.js';
+import {
+  INTERNAL_READING_TOOLS,
+  INTERNAL_SUBAGENT_TOOLS,
+  InternalAgentEngine,
+} from '../../server/src/internal/agentEngine.js';
 import type { LayoutWatcher } from '../../server/src/layoutPersistence.js';
 import {
   readLayoutFromFile,
   watchLayoutFile,
   writeLayoutToFile,
 } from '../../server/src/layoutPersistence.js';
-import { claudeProvider, copyHookScript } from '../../server/src/providers/index.js';
 import { PixelAgentsServer } from '../../server/src/server.js';
 import {
-  getProjectDirPath,
-  launchNewTerminal,
-  restoreAgents,
   sendCurrentAgentStatuses,
   sendExistingAgents,
   sendLayout,
 } from './agentManager.js';
 import {
-  CONFIG_KEY_AUTO_SHOW_PANEL,
   CONFIG_KEY_AUTO_SPAWN_AGENT,
   GLOBAL_KEY_ALWAYS_SHOW_LABELS,
   GLOBAL_KEY_HOOKS_ENABLED,
@@ -56,9 +59,9 @@ import {
   GLOBAL_KEY_LAST_SEEN_VERSION,
   GLOBAL_KEY_SOUND_ENABLED,
   GLOBAL_KEY_WATCH_ALL_SESSIONS,
+  LAYOUT_FILE_DIR,
   LAYOUT_REVISION_KEY,
 } from './constants.js';
-import { VscodeTerminalAdapter } from './vscodeTerminalAdapter.js';
 
 /** Cap on the pending-broadcast queue. If we exceed this, something has gone
  *  wrong (webviewReady never arriving) — log and drop the oldest. */
@@ -72,16 +75,14 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   // message handlers. Broadcasts that fire in this window are otherwise lost
   // (webview.postMessage delivers to a window without an active listener).
   // Buffer them here and flush on `webviewReady`. Without this, on slow CI
-  // runners hook events that arrive during iframe init (mock-claude scenarios
+  // runners agent events that arrive during iframe init
   // start writing within ~3 s of agent spawn) silently never reach the UI.
   private isWebviewReady = false;
   private pendingBroadcasts: Array<Record<string, unknown>> = [];
 
-  // Shared agent lifecycle core (timer Maps, scanners, hook handler, dismissal tracker)
-  private runtime: AgentRuntime;
-
-  // Global session scanning dismissal tracking
-  private globalDismissedFiles = new Set<string>();
+  private internalEngine: InternalAgentEngine;
+  private agentTerminal: OpenRouterAgentTerminal | null = null;
+  private agentTerminalHandle: vscode.Terminal | null = null;
 
   // Bundled default layout (loaded from assets/default-layout.json)
   defaultLayout: Record<string, unknown> | null = null;
@@ -104,6 +105,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     private readonly context: vscode.ExtensionContext,
     adapter: StateAdapter,
   ) {
+    loadDotEnv(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir());
+    configureOpenRouterInternalModelDefaults();
+
     this.adapter = adapter;
     this.store.setAdapter(this.adapter);
     this.store.on('agentAdded', (id, agent) => {
@@ -126,10 +130,13 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       this.sendOrBuffer(message);
     });
 
-    setTerminalAdapter(new VscodeTerminalAdapter());
-
-    // Create shared runtime (owns timer Maps, scanners, hook handler, dismissal tracker)
-    this.runtime = new AgentRuntime(this.store, claudeProvider);
+    this.internalEngine = new InternalAgentEngine(this.store, {
+      projectDir: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir(),
+      onConsoleLine: (line) => {
+        this.agentTerminal?.write(line);
+        console.log(`[Pixel Agents] ${line.trimEnd()}`);
+      },
+    });
 
     this.initServer();
   }
@@ -140,6 +147,21 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   private get webview(): vscode.Webview | undefined {
     return this.webviewView?.webview;
+  }
+
+  private ensureAgentTerminal(show = true): OpenRouterAgentTerminal {
+    if (!this.agentTerminal || !this.agentTerminalHandle) {
+      this.agentTerminal = new OpenRouterAgentTerminal(this.internalEngine, () => {
+        this.agentTerminal = null;
+        this.agentTerminalHandle = null;
+      });
+      this.agentTerminalHandle = vscode.window.createTerminal({
+        name: 'OpenRouter Agents',
+        pty: this.agentTerminal,
+      });
+    }
+    if (show) this.agentTerminalHandle.show();
+    return this.agentTerminal;
   }
 
   /** Post a message to the webview, or buffer it if the iframe isn't ready
@@ -163,22 +185,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   private initServer(): void {
     this.pixelAgentsServer = new PixelAgentsServer();
-    this.pixelAgentsServer.onHookEvent((providerId, event) => {
-      this.runtime.handleHookEvent(providerId, event);
-    });
 
     this.pixelAgentsServer
       .start({ store: this.store, embedded: true })
       .then((config) => {
-        // Server always starts regardless of hooks-enabled state.
-        // It's the foundation for WebSocket transport and health monitoring.
-        // Only hook installation/script-copy is gated by the toggle.
-        const hooksEnabled = this.adapter.getSetting<boolean>(GLOBAL_KEY_HOOKS_ENABLED, true);
-        this.runtime.hooksEnabled.current = hooksEnabled;
-        if (hooksEnabled) {
-          void claudeProvider.installHooks(`http://127.0.0.1:${config.port}`, config.token);
-          copyHookScript(this.context.extensionPath);
-        }
         console.log(`[Pixel Agents] Server: ready on port ${config.port}`);
       })
       .catch((e) => {
@@ -189,8 +199,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   resolveWebviewView(webviewView: vscode.WebviewView) {
     this.webviewView = webviewView;
     // Fresh iframe; any prior buffer is for the destroyed iframe and obsolete
-    // (the `webviewReady` handler resends current state via restoreAgents +
-    // sendCurrentAgentStatuses + asset loaders).
+    // (the `webviewReady` handler resends current state via sendCurrentAgentStatuses
+    // + asset loaders).
     this.isWebviewReady = false;
     this.pendingBroadcasts = [];
     webviewView.webview.options = { enableScripts: true };
@@ -198,33 +208,30 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.onDidReceiveMessage(async (message) => {
       if (message.type === 'launchAgent') {
-        const prevAgentIds = new Set(this.store.keys());
-        await launchNewTerminal(
-          this.store.nextAgentId,
-          this.store.nextTerminalIndex,
-          this.store,
-          this.runtime.activeAgentId,
-          this.runtime.knownJsonlFiles,
-          this.runtime.fileWatchers,
-          this.runtime.pollingTimers,
-          this.runtime.waitingTimers,
-          this.runtime.permissionTimers,
-          this.runtime.jsonlPollTimers,
-          this.runtime.projectScanTimer,
-          () => this.store.persist(),
-          message.folderPath as string | undefined,
-          message.bypassPermissions as boolean | undefined,
-        );
-        // Register newly created agent(s) with hook handler
-        for (const [id, agent] of this.store) {
-          if (!prevAgentIds.has(id)) {
-            this.runtime.registerAgent(agent.sessionId, id);
-          }
+        this.ensureAgentTerminal();
+        this.internalEngine.createDefaultTeam(message.folderPath as string | undefined);
+      } else if (message.type === 'sendAgentMessage') {
+        if (
+          typeof message.id === 'number' &&
+          typeof message.content === 'string' &&
+          message.content.trim()
+        ) {
+          void this.internalEngine.sendMessage(message.id, message.content);
         }
       } else if (message.type === 'focusAgent') {
         const agent = this.store.get(message.id);
         if (agent) {
-          if (agent.terminalRef) {
+          if (agent.providerId === 'internal') {
+            this.ensureAgentTerminal();
+            const prompt = await vscode.window.showInputBox({
+              prompt: `Message agent-${agent.id}`,
+              placeHolder: 'Ask this OpenRouter agent to do something...',
+              ignoreFocusOut: true,
+            });
+            if (prompt?.trim()) {
+              void this.internalEngine.sendMessage(agent.id, prompt.trim());
+            }
+          } else if (agent.terminalRef) {
             agent.terminalRef.show();
           } else if (agent.leadAgentId !== undefined) {
             // Teammate (tmux): focus the lead's terminal instead
@@ -237,13 +244,13 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       } else if (message.type === 'closeAgent') {
         const agent = this.store.get(message.id);
         if (agent) {
-          if (agent.terminalRef) {
+          if (agent.providerId === 'internal') {
+            this.internalEngine.stopAgent(message.id);
+          } else if (agent.terminalRef) {
             agent.terminalRef.dispose();
           } else {
-            // External agent -- remove from tracking and dismiss the file
-            // so the external scanner doesn't re-adopt it
-            this.runtime.dismissalTracker.dismiss(agent.jsonlFile);
-            this.runtime.removeAgent(message.id);
+            this.store.delete(message.id);
+            this.store.persist();
           }
         }
       } else if (message.type === 'saveAgentSeats') {
@@ -262,54 +269,12 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       } else if (message.type === 'setHooksEnabled') {
         const enabled = message.enabled as boolean;
         this.adapter.setSetting(GLOBAL_KEY_HOOKS_ENABLED, enabled);
-        this.runtime.hooksEnabled.current = enabled;
-        if (enabled) {
-          const serverConfig = this.pixelAgentsServer?.getConfig();
-          void claudeProvider.installHooks(
-            serverConfig ? `http://127.0.0.1:${serverConfig.port}` : '',
-            serverConfig?.token ?? '',
-          );
-          copyHookScript(this.context.extensionPath);
-          console.log('[Pixel Agents] Hooks enabled by user');
-        } else {
-          void claudeProvider.uninstallHooks();
-          console.log('[Pixel Agents] Hooks disabled by user');
-        }
+        console.log(`[Pixel Agents] Hook setting ignored; OpenRouter terminal agents are active (${enabled})`);
       } else if (message.type === 'setHooksInfoShown') {
         this.adapter.setSetting(GLOBAL_KEY_HOOKS_INFO_SHOWN, true);
       } else if (message.type === 'setWatchAllSessions') {
         const enabled = message.enabled as boolean;
         this.adapter.setSetting(GLOBAL_KEY_WATCH_ALL_SESSIONS, enabled);
-        this.runtime.watchAllSessions.current = enabled;
-        if (enabled) {
-          // Clear only toggle-specific dismissals so global agents can be re-adopted
-          for (const file of this.globalDismissedFiles) {
-            this.runtime.dismissalTracker.clearDismissal(file);
-          }
-          this.globalDismissedFiles.clear();
-        } else {
-          // Remove all external agents not from the current workspace folders
-          const workspaceDirs = new Set<string>();
-          for (const folder of vscode.workspace.workspaceFolders ?? []) {
-            const dir = getProjectDirPath(folder.uri.fsPath);
-            if (dir) workspaceDirs.add(dir);
-          }
-          const toRemove: number[] = [];
-          for (const [id, agent] of this.store) {
-            if (agent.isExternal && !workspaceDirs.has(agent.projectDir)) {
-              toRemove.push(id);
-            }
-          }
-          for (const id of toRemove) {
-            const agent = this.store.get(id);
-            if (agent) {
-              this.runtime.dismissalTracker.dismiss(agent.jsonlFile);
-              this.globalDismissedFiles.add(agent.jsonlFile);
-              this.runtime.knownJsonlFiles.delete(agent.jsonlFile);
-            }
-            this.runtime.removeAgent(id);
-          }
-        }
       } else if (message.type === 'webviewReady') {
         // Flush any messages buffered while the iframe was loading. Mark
         // ready BEFORE flush so re-entrant broadcasts (triggered by handlers
@@ -321,33 +286,15 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           this.webview?.postMessage(msg);
         }
         // Provider capabilities: tool taxonomy for webview animation + subagent rendering.
-        // Sent once before restoreAgents so characters render with correct animations
+        // Sent once before agent messages so characters render with correct animations
         // from the first frame.
         this.webview?.postMessage({
           type: 'providerCapabilities',
-          readingTools: [...claudeProvider.readingTools],
-          subagentToolNames: [...claudeProvider.subagentToolNames],
+          readingTools: [...INTERNAL_READING_TOOLS],
+          subagentToolNames: [...INTERNAL_SUBAGENT_TOOLS],
         });
-        restoreAgents(
-          this.adapter,
-          this.store.nextAgentId,
-          this.store.nextTerminalIndex,
-          this.store,
-          this.runtime.knownJsonlFiles,
-          this.runtime.fileWatchers,
-          this.runtime.pollingTimers,
-          this.runtime.waitingTimers,
-          this.runtime.permissionTimers,
-          this.runtime.jsonlPollTimers,
-          this.runtime.projectScanTimer,
-          this.runtime.activeAgentId,
-        );
-        // Register all restored agents with hook handler
-        for (const agent of this.store.values()) {
-          this.runtime.registerAgent(agent.sessionId, agent.id);
-        }
 
-        // Auto-spawn: launch one agent on first webviewReady if the setting is
+        // Auto-spawn: launch a five-agent OpenRouter team on first webviewReady if the setting is
         // enabled and no agents are currently running.
         if (
           !this.autoSpawnAttempted &&
@@ -356,35 +303,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         ) {
           this.autoSpawnAttempted = true;
           console.log('[Pixel Agents] Auto-spawning agent on startup');
-          // When the user also opted into autoShowPanel, skip terminal.show()
-          // so the panel view stays on Pixel Agents. The terminal still runs;
-          // clicking the character focuses it via the focusAgent handler.
-          const autoShowPanel = vscode.workspace
-            .getConfiguration()
-            .get<boolean>(CONFIG_KEY_AUTO_SHOW_PANEL, false);
-          const prevAgentIds = new Set(this.store.keys());
-          await launchNewTerminal(
-            this.store.nextAgentId,
-            this.store.nextTerminalIndex,
-            this.store,
-            this.runtime.activeAgentId,
-            this.runtime.knownJsonlFiles,
-            this.runtime.fileWatchers,
-            this.runtime.pollingTimers,
-            this.runtime.waitingTimers,
-            this.runtime.permissionTimers,
-            this.runtime.jsonlPollTimers,
-            this.runtime.projectScanTimer,
-            () => this.store.persist(),
-            undefined,
-            undefined,
-            autoShowPanel,
-          );
-          for (const [id, agent] of this.store) {
-            if (!prevAgentIds.has(id)) {
-              this.runtime.registerAgent(agent.sessionId, id);
-            }
-          }
+          this.ensureAgentTerminal(false);
+          this.internalEngine.createDefaultTeam();
         } else {
           // Mark as attempted even when skipping, so subsequent panel focuses
           // (which retrigger webviewReady) never auto-spawn unexpectedly.
@@ -404,8 +324,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           GLOBAL_KEY_ALWAYS_SHOW_LABELS,
           false,
         );
-        this.runtime.watchAllSessions.current = watchAllSessions;
-        const hooksEnabled = this.adapter.getSetting<boolean>(GLOBAL_KEY_HOOKS_ENABLED, true);
+        const hooksEnabled = false;
         const hooksInfoShown = this.adapter.getSetting<boolean>(GLOBAL_KEY_HOOKS_INFO_SHOWN, false);
         const config = readConfig();
         this.webview?.postMessage({
@@ -429,30 +348,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           });
         }
 
-        // Ensure project scan runs even with no restored agents (to adopt external terminals)
-        const projectDir = getProjectDirPath();
         const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
         console.log(`[Pixel Agents] Debug: Platform: ${process.platform}, arch: ${process.arch}`);
         console.log('[Extension] workspaceRoot:', workspaceRoot);
-        console.log('[Extension] projectDir:', projectDir);
-        this.runtime.startProjectScan(projectDir);
-
-        // Start external session scanning (detects VS Code extension panel sessions)
-        this.runtime.startExternalScanning(projectDir);
-
-        // In multi-root workspaces, also scan project dirs for all other folders
-        // so agents running in any workspace folder are discovered
-        if (wsFolders && wsFolders.length > 1) {
-          for (const folder of wsFolders) {
-            const folderProjectDir = getProjectDirPath(folder.uri.fsPath);
-            if (folderProjectDir && folderProjectDir !== projectDir) {
-              console.log(`[Pixel Agents] Registering additional project dir: ${folderProjectDir}`);
-              this.runtime.startProjectScan(folderProjectDir);
-            }
-          }
-        }
-
-        this.runtime.startStaleCheck();
 
         // Load furniture assets BEFORE sending layout
         (async () => {
@@ -567,9 +465,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         }
         this.webview?.postMessage({ type: 'agentDiagnostics', agents: diagnostics });
       } else if (message.type === 'openSessionsFolder') {
-        const projectDir = getProjectDirPath();
-        if (projectDir && fs.existsSync(projectDir)) {
-          vscode.env.openExternal(vscode.Uri.file(projectDir));
+        const sessionsDir = path.join(os.homedir(), LAYOUT_FILE_DIR, 'sessions');
+        if (fs.existsSync(sessionsDir)) {
+          vscode.env.openExternal(vscode.Uri.file(sessionsDir));
         }
       } else if (message.type === 'exportLayout') {
         const layout = readLayoutFromFile();
@@ -643,11 +541,9 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     });
 
     vscode.window.onDidChangeActiveTerminal((terminal) => {
-      this.runtime.activeAgentId.current = null;
       if (!terminal) return;
       for (const [id, agent] of this.store) {
         if (agent.terminalRef && agent.terminalRef === terminal) {
-          this.runtime.activeAgentId.current = id;
           webviewView.webview.postMessage({ type: 'agentSelected', id });
           break;
         }
@@ -657,17 +553,8 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
     vscode.window.onDidCloseTerminal((closed) => {
       for (const [id, agent] of this.store) {
         if (agent.terminalRef && agent.terminalRef === closed) {
-          if (this.runtime.activeAgentId.current === id) {
-            this.runtime.activeAgentId.current = null;
-          }
-          // If this is a team lead, remove its teammates
-          if (agent.isTeamLead) {
-            this.runtime.removeTeammates(id);
-          }
-          // Dismiss JSONL so external scanner doesn't re-adopt it
-          this.runtime.dismissalTracker.dismiss(agent.jsonlFile);
-          this.runtime.unregisterAgent(agent.sessionId);
-          this.runtime.removeAgent(id);
+          this.store.delete(id);
+          this.store.persist();
         }
       }
     });
@@ -797,7 +684,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   dispose() {
     this.pixelAgentsServer?.stop();
     this.pixelAgentsServer = null;
-    this.runtime.dispose();
+    this.agentTerminalHandle?.dispose();
+    this.agentTerminalHandle = null;
+    this.agentTerminal = null;
+    this.internalEngine.dispose();
     this.layoutWatcher?.dispose();
     this.layoutWatcher = null;
     this.store.dispose();
@@ -817,4 +707,140 @@ function getWebviewContent(webview: vscode.Webview, extensionUri: vscode.Uri): s
   });
 
   return html;
+}
+
+class OpenRouterAgentTerminal implements vscode.Pseudoterminal {
+  private readonly writeEmitter = new vscode.EventEmitter<string>();
+  readonly onDidWrite = this.writeEmitter.event;
+  private input = '';
+  private isOpen = false;
+
+  constructor(
+    private readonly engine: InternalAgentEngine,
+    private readonly onClose: () => void,
+  ) {}
+
+  open(): void {
+    this.isOpen = true;
+    this.write('OpenRouter Agents terminal\r\n');
+    this.write('Model: google/gemma-4-31b-it via OpenRouter\r\n');
+    this.write('Commands: /team [path], /new [path], /agent <id> <message>, /stop <id>, /status, /help\r\n');
+    this.prompt();
+  }
+
+  close(): void {
+    this.isOpen = false;
+    this.onClose();
+    this.writeEmitter.dispose();
+  }
+
+  handleInput(data: string): void {
+    for (const char of data) {
+      if (char === '\r') {
+        const command = this.input.trim();
+        this.input = '';
+        this.write('\r\n');
+        void this.runCommand(command);
+      } else if (char === '\u007f') {
+        if (this.input.length > 0) {
+          this.input = this.input.slice(0, -1);
+          this.write('\b \b');
+        }
+      } else if (char >= ' ') {
+        this.input += char;
+        this.write(char);
+      }
+    }
+  }
+
+  write(text: string): void {
+    if (!this.isOpen) return;
+    this.writeEmitter.fire(text.replace(/\n/g, '\r\n'));
+  }
+
+  private prompt(): void {
+    this.write('openrouter-agents> ');
+  }
+
+  private async runCommand(command: string): Promise<void> {
+    if (!command) {
+      this.prompt();
+      return;
+    }
+
+    if (command === '/help') {
+      this.write('Commands:\r\n');
+      this.write('  /team [path]               Create five OpenRouter API-backed agents\r\n');
+      this.write('  /new [path]                Create one OpenRouter API-backed agent\r\n');
+      this.write('  /agent <id> <message>      Send a message to one agent\r\n');
+      this.write('  /stop <id>                 Stop and remove an agent\r\n');
+      this.write('  /status                    Show internal agents\r\n');
+      this.write('  /clear                     Clear this terminal\r\n');
+      this.prompt();
+      return;
+    }
+
+    if (command === '/clear') {
+      this.write('\x1b[2J\x1b[3J\x1b[H');
+      this.prompt();
+      return;
+    }
+
+    if (command === '/status') {
+      for (const line of this.engine.statusLines()) {
+        this.write(`${line}\r\n`);
+      }
+      this.prompt();
+      return;
+    }
+
+    if (command.startsWith('/team')) {
+      const folderPath = command.slice('/team'.length).trim() || undefined;
+      const agents = this.engine.createDefaultTeam(folderPath);
+      this.write(`Created OpenRouter team: ${agents.map((agent) => `agent-${agent.id}`).join(', ')}\r\n`);
+      this.prompt();
+      return;
+    }
+
+    if (command.startsWith('/new')) {
+      const folderPath = command.slice('/new'.length).trim() || undefined;
+      const agent = this.engine.createAgent(folderPath);
+      this.write(`Created agent-${agent.id}\r\n`);
+      this.prompt();
+      return;
+    }
+
+    if (command.startsWith('/stop ')) {
+      const id = Number.parseInt(command.slice('/stop '.length).trim(), 10);
+      if (!Number.isFinite(id)) {
+        this.write('Usage: /stop <id>\r\n');
+      } else if (!this.engine.stopAgent(id)) {
+        this.write(`Agent ${id} was not found.\r\n`);
+      }
+      this.prompt();
+      return;
+    }
+
+    if (command.startsWith('/agent ')) {
+      const rest = command.slice('/agent '.length).trim();
+      const firstSpace = rest.indexOf(' ');
+      const id = Number.parseInt(rest.slice(0, firstSpace), 10);
+      const message = firstSpace === -1 ? '' : rest.slice(firstSpace + 1).trim();
+      if (!Number.isFinite(id) || !message) {
+        this.write('Usage: /agent <id> <message>\r\n');
+        this.prompt();
+        return;
+      }
+      try {
+        await this.engine.sendMessage(id, message);
+      } catch (err) {
+        this.write(`${err instanceof Error ? err.message : String(err)}\r\n`);
+      }
+      this.prompt();
+      return;
+    }
+
+    this.write('Unknown command. Try /help.\r\n');
+    this.prompt();
+  }
 }

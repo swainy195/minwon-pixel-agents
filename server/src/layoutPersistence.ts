@@ -23,7 +23,12 @@ export function readLayoutFromFile(): Record<string, unknown> | null {
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(raw) as Record<string, unknown>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!isValidLayout(parsed)) {
+      console.warn('[Pixel Agents] Ignoring invalid layout file; falling back to bundled default');
+      return null;
+    }
+    return parsed;
   } catch (err) {
     console.error('[Pixel Agents] Failed to read layout file:', err);
     return null;
@@ -31,6 +36,10 @@ export function readLayoutFromFile(): Record<string, unknown> | null {
 }
 
 export function writeLayoutToFile(layout: Record<string, unknown>): void {
+  if (!isValidLayout(layout)) {
+    console.error('[Pixel Agents] Refusing to write invalid layout file');
+    return;
+  }
   const filePath = getLayoutFilePath();
   const dir = path.dirname(filePath);
   try {
@@ -44,6 +53,25 @@ export function writeLayoutToFile(layout: Record<string, unknown>): void {
   } catch (err) {
     console.error('[Pixel Agents] Failed to write layout file:', err);
   }
+}
+
+function isValidLayout(layout: Record<string, unknown> | null | undefined): boolean {
+  if (!layout || typeof layout !== 'object') return false;
+  if (layout.version !== 1) return false;
+  if (typeof layout.cols !== 'number' || typeof layout.rows !== 'number') return false;
+  if (!Number.isInteger(layout.cols) || !Number.isInteger(layout.rows)) return false;
+  if (layout.cols <= 0 || layout.rows <= 0) return false;
+  if (!Array.isArray(layout.tiles) || layout.tiles.length !== layout.cols * layout.rows) {
+    return false;
+  }
+  if (!Array.isArray(layout.furniture)) return false;
+  if (
+    layout.tileColors !== undefined &&
+    (!Array.isArray(layout.tileColors) || layout.tileColors.length !== layout.tiles.length)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 interface LayoutLoadResult {
@@ -129,6 +157,10 @@ export function watchLayoutFile(
 
       const raw = fs.readFileSync(filePath, 'utf-8');
       const layout = JSON.parse(raw) as Record<string, unknown>;
+      if (!isValidLayout(layout)) {
+        console.warn('[Pixel Agents] Ignoring invalid external layout change');
+        return;
+      }
       console.log('[Pixel Agents] External layout change detected');
       onExternalChange(layout);
     } catch (err) {

@@ -265,6 +265,148 @@ export function dispatchMockMessages(): void {
     extensionVersion: '1.3.0',
     lastSeenVersion: '1.2',
   });
+  dispatch({
+    type: 'providerCapabilities',
+    readingTools: ['Read', 'Grep', 'Glob', 'LS', 'WebSearch'],
+    subagentToolNames: ['Task', 'Agent'],
+  });
+  dispatch({
+    type: 'workspaceFolders',
+    folders: [{ name: 'complaint-draft-multi-agent', path: 'C:\\demo\\complaint-draft-multi-agent' }],
+  });
+  for (const agent of complaintAgents) {
+    dispatch({ type: 'agentCreated', id: agent.id, folderName: 'complaint-draft-multi-agent' });
+  }
+  for (const agent of complaintAgents) {
+    dispatch({
+      type: 'agentTeamInfo',
+      id: agent.id,
+      teamName: 'Complaint Draft Multi-Agent',
+      agentName: agent.name,
+      isTeamLead: agent.id === complaintLeadAgentId,
+      leadAgentId: agent.id === complaintLeadAgentId ? undefined : complaintLeadAgentId,
+    });
+  }
+
+  startDemoAgentLoop(dispatch);
 
   console.log('[BrowserMock] Messages dispatched');
+}
+
+const complaintLeadAgentId = 1;
+
+const complaintAgents = [
+  { id: 1, name: 'Coordinator' },
+  { id: 2, name: 'Intake Parser' },
+  { id: 3, name: 'Category Classifier' },
+  { id: 4, name: 'Policy Router' },
+  { id: 5, name: 'Draft Writer' },
+] as const;
+
+type DemoOfficeStateRef = {
+  current?: {
+    characters: Map<number, unknown>;
+    walkableTiles: Array<{ col: number; row: number }>;
+    walkToTile: (agentId: number, col: number, row: number) => boolean;
+  } | null;
+};
+
+declare global {
+  interface Window {
+    __pixelAgentsDemoStarted?: boolean;
+    __officeStateRef?: DemoOfficeStateRef;
+  }
+}
+
+function startDemoAgentLoop(dispatch: (data: unknown) => void): void {
+  if (window.__pixelAgentsDemoStarted) return;
+  window.__pixelAgentsDemoStarted = true;
+
+  const agentIds = complaintAgents.map((agent) => agent.id);
+  let toolSeq = 0;
+  let tokenSeq = 0;
+
+  function randomWalk(agentId: number): void {
+    const os = window.__officeStateRef?.current;
+    if (!os || !os.characters.has(agentId) || os.walkableTiles.length === 0) return;
+    const target = os.walkableTiles[Math.floor(Math.random() * os.walkableTiles.length)];
+    dispatch({ type: 'agentStatus', id: agentId, status: 'waiting', awaitingInput: false });
+    os.walkToTile(agentId, target.col, target.row);
+  }
+
+  function startWork(
+    agentId: number,
+    toolName: string,
+    status: string,
+    durationMs = 2600,
+    permissionWait = false,
+  ): void {
+    const toolId = `complaint-${agentId}-${toolSeq++}`;
+    dispatch({ type: 'agentStatus', id: agentId, status: 'active' });
+    dispatch({
+      type: 'agentToolStart',
+      id: agentId,
+      toolId,
+      toolName,
+      status,
+      permissionActive: permissionWait,
+    });
+    if (permissionWait) {
+      window.setTimeout(() => dispatch({ type: 'agentToolPermission', id: agentId }), 700);
+      window.setTimeout(() => dispatch({ type: 'agentToolPermissionClear', id: agentId }), 2100);
+    }
+    window.setTimeout(() => dispatch({ type: 'agentToolDone', id: agentId, toolId }), durationMs);
+    window.setTimeout(() => dispatch({ type: 'agentToolsClear', id: agentId }), durationMs + 950);
+    window.setTimeout(
+      () =>
+        dispatch({
+          type: 'agentTokenUsage',
+          id: agentId,
+          inputTokens: 1200 + tokenSeq * 173,
+          outputTokens: 260 + tokenSeq++ * 41,
+        }),
+      durationMs + 300,
+    );
+  }
+
+  function markWaiting(agentId: number, awaitingInput = false): void {
+    dispatch({ type: 'agentStatus', id: agentId, status: 'waiting', awaitingInput });
+  }
+
+  function runComplaintCycle(): void {
+    startWork(1, 'Read', 'Reading incoming complaint queue', 2600);
+    startWork(2, 'Read', 'Extracting petitioner facts', 3200);
+
+    window.setTimeout(() => {
+      startWork(3, 'Grep', 'Matching complaint taxonomy', 3000);
+      startWork(4, 'WebSearch', 'Checking routing rules', 3600);
+    }, 2200);
+
+    window.setTimeout(() => {
+      startWork(1, 'Agent', 'Coordinating five-agent review', 3600);
+      startWork(5, 'Write', 'Drafting response outline', 4200);
+    }, 5200);
+
+    window.setTimeout(() => {
+      startWork(3, 'Edit', 'Refining final category', 2800);
+      startWork(4, 'Read', 'Verifying responsible department', 3000, true);
+      startWork(5, 'Write', 'Preparing civil complaint reply', 4300);
+    }, 9000);
+
+    window.setTimeout(() => {
+      markWaiting(1, true);
+      markWaiting(2);
+      markWaiting(3);
+      markWaiting(4);
+      markWaiting(5);
+    }, 14500);
+  }
+
+  window.setTimeout(runComplaintCycle, 1200);
+
+  window.setInterval(() => {
+    for (const id of agentIds) randomWalk(id);
+  }, 5500);
+
+  window.setInterval(runComplaintCycle, 19000);
 }

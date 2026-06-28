@@ -15,10 +15,6 @@ interface SettingsModalProps {
   alwaysShowOverlay: boolean;
   onToggleAlwaysShowOverlay: () => void;
   externalAssetDirectories: string[];
-  watchAllSessions: boolean;
-  onToggleWatchAllSessions: () => void;
-  hooksEnabled: boolean;
-  onToggleHooksEnabled: () => void;
 }
 
 export function SettingsModal({
@@ -29,10 +25,6 @@ export function SettingsModal({
   alwaysShowOverlay,
   onToggleAlwaysShowOverlay,
   externalAssetDirectories,
-  watchAllSessions,
-  onToggleWatchAllSessions,
-  hooksEnabled,
-  onToggleHooksEnabled,
 }: SettingsModalProps) {
   const [soundLocal, setSoundLocal] = useState(isSoundEnabled);
 
@@ -97,16 +89,6 @@ export function SettingsModal({
           setSoundLocal(newVal);
           transport.send({ type: 'setSoundEnabled', enabled: newVal });
         }}
-      />
-      <Checkbox
-        label="Watch All Sessions"
-        checked={watchAllSessions}
-        onChange={onToggleWatchAllSessions}
-      />
-      <Checkbox
-        label="Instant Detection (Hooks)"
-        checked={hooksEnabled}
-        onChange={onToggleHooksEnabled}
       />
       <Checkbox
         label="Always Show Labels"

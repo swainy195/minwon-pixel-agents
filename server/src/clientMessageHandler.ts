@@ -1,16 +1,11 @@
-import type { AgentRuntime } from './agentRuntime.js';
 import type { AgentStateStore } from './agentStateStore.js';
 import type { LoadedAssets, LoadedCharacterSprites, LoadedPetSprites } from './assetLoader.js';
 import { readConfig, writeConfig } from './configPersistence.js';
 import type { InternalAgentEngine } from './internal/agentEngine.js';
 import { INTERNAL_READING_TOOLS, INTERNAL_SUBAGENT_TOOLS } from './internal/agentEngine.js';
-import { readLayoutFromFile, writeLayoutToFile } from './layoutPersistence.js';
-import { claudeProvider } from './providers/index.js';
+import { loadLayout, writeLayoutToFile } from './layoutPersistence.js';
 
 type WsSend = (message: Record<string, unknown>) => void;
-
-/** Async hook toggle side effect (install/uninstall + script copy). Provided by cli.ts. */
-export type SetHooksEnabledSideEffect = (enabled: boolean) => Promise<void> | void;
 
 /** Cached assets loaded at server startup. Sent to each WebSocket client on webviewReady. */
 export interface AssetCache {
@@ -24,11 +19,8 @@ export interface AssetCache {
 
 export interface ClientMessageContext {
   store: AgentStateStore;
-  runtime?: AgentRuntime;
   internalEngine?: InternalAgentEngine;
   cache: AssetCache | null;
-  /** Install/uninstall hooks side effect. Needs server url+token known only to cli.ts. */
-  onSetHooksEnabled?: SetHooksEnabledSideEffect;
 }
 
 // ── Setting key constants (mirror adapters/vscode/constants.ts) ──
@@ -51,7 +43,7 @@ export function handleClientMessage(
   send: WsSend,
   ctx: ClientMessageContext,
 ): void {
-  const { store, runtime } = ctx;
+  const { store } = ctx;
   const adapter = store.getAdapter();
 
   switch (msg.type) {
@@ -88,15 +80,12 @@ export function handleClientMessage(
     case 'setWatchAllSessions': {
       const enabled = msg.enabled as boolean;
       adapter?.setSetting(KEY_WATCH_ALL_SESSIONS, enabled);
-      if (runtime) runtime.watchAllSessions.current = enabled;
       break;
     }
 
     case 'setHooksEnabled': {
       const enabled = msg.enabled as boolean;
       adapter?.setSetting(KEY_HOOKS_ENABLED, enabled);
-      if (runtime) runtime.hooksEnabled.current = enabled;
-      void ctx.onSetHooksEnabled?.(enabled);
       break;
     }
 
@@ -106,7 +95,18 @@ export function handleClientMessage(
 
     case 'launchAgent':
       if (ctx.internalEngine) {
-        ctx.internalEngine.createAgent(msg.folderPath as string | undefined);
+        ctx.internalEngine.createDefaultTeam(msg.folderPath as string | undefined);
+      }
+      break;
+
+    case 'sendAgentMessage':
+      if (
+        ctx.internalEngine &&
+        typeof msg.id === 'number' &&
+        typeof msg.content === 'string' &&
+        msg.content.trim()
+      ) {
+        void ctx.internalEngine.sendMessage(msg.id, msg.content);
       }
       break;
 
@@ -146,16 +146,14 @@ export function handleClientMessage(
 }
 
 function handleWebviewReady(send: WsSend, ctx: ClientMessageContext): void {
-  const { store, runtime, cache } = ctx;
+  const { store, cache } = ctx;
   const adapter = store.getAdapter();
 
   // 1. Provider capabilities (must arrive before any agent messages)
   send({
     type: 'providerCapabilities',
-    readingTools: [...new Set([...claudeProvider.readingTools, ...INTERNAL_READING_TOOLS])],
-    subagentToolNames: [
-      ...new Set([...claudeProvider.subagentToolNames, ...INTERNAL_SUBAGENT_TOOLS]),
-    ],
+    readingTools: [...INTERNAL_READING_TOOLS],
+    subagentToolNames: [...INTERNAL_SUBAGENT_TOOLS],
   });
 
   // 2. Assets (from server cache, loaded at startup via pngjs)
@@ -186,8 +184,12 @@ function handleWebviewReady(send: WsSend, ctx: ClientMessageContext): void {
   }
 
   // 3. Layout (saved file, or bundled default)
-  const savedLayout = readLayoutFromFile();
-  send({ type: 'layoutLoaded', layout: savedLayout ?? cache?.defaultLayout ?? null });
+  const loadedLayout = loadLayout(cache?.defaultLayout ?? null);
+  send({
+    type: 'layoutLoaded',
+    layout: loadedLayout?.layout ?? null,
+    wasReset: loadedLayout?.wasReset ?? false,
+  });
 
   // 4. Settings (from adapter, with sensible defaults when adapter is absent)
   const cfg = readConfig();
@@ -205,17 +207,11 @@ function handleWebviewReady(send: WsSend, ctx: ClientMessageContext): void {
     externalAssetDirectories: cfg.externalAssetDirectories,
   });
 
-  // Sync runtime refs with the persisted settings so scanners behave correctly
-  // from the first tick after a server restart.
-  if (runtime) {
-    runtime.watchAllSessions.current = watchAllSessions;
-    runtime.hooksEnabled.current = hooksEnabled;
+  // 5. Existing agents
+  if (ctx.internalEngine && store.size === 0) {
+    ctx.internalEngine.createDefaultTeam();
   }
 
-  // 5. Restore persisted external agents (standalone only; VS Code handles its own restore)
-  runtime?.restoreExternalAgents();
-
-  // 6. Existing agents (either just restored, or from VS Code adapter if present)
   const agentIds: number[] = [];
   const folderNames: Record<number, string> = {};
   const externalAgents: Record<number, boolean> = {};

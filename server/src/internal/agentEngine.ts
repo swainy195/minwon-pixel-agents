@@ -23,8 +23,24 @@ interface InternalAgentSession {
   logFile: string;
 }
 
+interface CreateInternalAgentOptions {
+  teamName?: string;
+  agentName?: string;
+  isTeamLead?: boolean;
+  leadAgentId?: number;
+  teamUsesTmux?: boolean;
+}
+
 export const INTERNAL_READING_TOOLS = new Set(['read_file', 'list_files', 'search_text']);
 export const INTERNAL_SUBAGENT_TOOLS = new Set(['spawn_agent']);
+const DEFAULT_TEAM_NAME = 'OpenRouter Gemma Team';
+const DEFAULT_TEAM_ROLES = [
+  'Coordinator',
+  'Researcher',
+  'Planner',
+  'Implementer',
+  'Reviewer',
+] as const;
 
 export class InternalAgentEngine {
   private readonly sessions = new Map<number, InternalAgentSession>();
@@ -34,7 +50,30 @@ export class InternalAgentEngine {
     private readonly options: InternalAgentEngineOptions = {},
   ) {}
 
-  createAgent(folderPath?: string): AgentState {
+  createDefaultTeam(folderPath?: string): AgentState[] {
+    const agents: AgentState[] = [];
+    let leadAgentId: number | undefined;
+    for (const [index, role] of DEFAULT_TEAM_ROLES.entries()) {
+      const agent = this.createAgent(folderPath, {
+        teamName: DEFAULT_TEAM_NAME,
+        agentName: role,
+        isTeamLead: index === 0,
+        leadAgentId,
+        teamUsesTmux: false,
+      });
+      if (index === 0) {
+        leadAgentId = agent.id;
+        agent.leadAgentId = undefined;
+      } else {
+        agent.leadAgentId = leadAgentId;
+      }
+      agents.push(agent);
+    }
+    this.store.persist();
+    return agents;
+  }
+
+  createAgent(folderPath?: string, options: CreateInternalAgentOptions = {}): AgentState {
     const id = this.store.nextAgentId.current++;
     const sessionId = crypto.randomUUID();
     const projectDir = folderPath ?? this.options.projectDir ?? process.cwd();
@@ -69,13 +108,21 @@ export class InternalAgentEngine {
       inputTokens: 0,
       outputTokens: 0,
       folderName: path.basename(projectDir),
+      teamName: options.teamName,
+      agentName: options.agentName,
+      isTeamLead: options.isTeamLead,
+      leadAgentId: options.leadAgentId,
+      teamUsesTmux: options.teamUsesTmux,
     };
 
     const config = readConfig();
+    const systemPrompt = options.agentName
+      ? `${config.internalModel.defaultSystemPrompt}\n\nYou are the ${options.agentName} in a five-agent OpenRouter team. Coordinate with the user's intent, stay concise, and focus on your role.`
+      : config.internalModel.defaultSystemPrompt;
     const session: InternalAgentSession = {
       agentId: id,
       sessionId,
-      messages: [{ role: 'system', content: config.internalModel.defaultSystemPrompt }],
+      messages: [{ role: 'system', content: systemPrompt }],
       controller: null,
       logFile,
     };
@@ -85,6 +132,17 @@ export class InternalAgentEngine {
     this.store.set(id, agent);
     this.store.persist();
     this.store.broadcast({ type: 'agentStatus', id, status: 'waiting', awaitingInput: true });
+    if (options.teamName) {
+      this.store.broadcast({
+        type: 'agentTeamInfo',
+        id,
+        teamName: options.teamName,
+        agentName: options.agentName,
+        isTeamLead: options.isTeamLead,
+        leadAgentId: options.leadAgentId,
+        teamUsesTmux: options.teamUsesTmux,
+      });
+    }
     this.log(`[agent-${id}] created in ${projectDir}`);
     return agent;
   }

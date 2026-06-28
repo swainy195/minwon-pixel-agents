@@ -39,6 +39,7 @@ export type ServerMessage =
 export type ClientMessage =
   | WebviewReady
   | LaunchAgent
+  | SendAgentMessage
   | FocusAgent
   | CloseAgent
   | SaveAgentSeats
@@ -287,6 +288,12 @@ export interface LaunchAgent {
   type: 'launchAgent';
   folderPath?: string;
   bypassPermissions?: boolean;
+}
+
+export interface SendAgentMessage {
+  type: 'sendAgentMessage';
+  id: number;
+  content: string;
 }
 
 export interface FocusAgent {

@@ -60,13 +60,9 @@ function defaultInternalModelSettings(): InternalModelSettings {
     provider: 'openai-compatible',
     baseUrl:
       process.env['OPENROUTER_BASE_URL'] ??
-      process.env['OPENAI_BASE_URL'] ??
       'https://openrouter.ai/api/v1',
-    model:
-      process.env['OPENROUTER_MODEL'] ??
-      process.env['OPENAI_MODEL'] ??
-      'google/gemma-4-31b-it',
-    apiKeyEnv: process.env['OPENROUTER_API_KEY'] ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY',
+    model: process.env['OPENROUTER_MODEL'] ?? 'google/gemma-4-31b-it',
+    apiKeyEnv: 'OPENROUTER_API_KEY',
     defaultSystemPrompt:
       'You are a helpful coding agent running inside Pixel Agents. Be concise, practical, and explain important actions before taking them.',
     temperature: 0.2,
@@ -192,4 +188,16 @@ export function writeConfig(config: PixelAgentsConfig): void {
   } catch (err) {
     console.error('[Pixel Agents] Failed to write config file:', err);
   }
+}
+
+export function configureOpenRouterInternalModelDefaults(): void {
+  const cfg = readConfig();
+  cfg.internalModel = {
+    ...cfg.internalModel,
+    provider: 'openai-compatible',
+    baseUrl: process.env['OPENROUTER_BASE_URL'] ?? 'https://openrouter.ai/api/v1',
+    model: process.env['OPENROUTER_MODEL'] ?? 'google/gemma-4-31b-it',
+    apiKeyEnv: 'OPENROUTER_API_KEY',
+  };
+  writeConfig(cfg);
 }

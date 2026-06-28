@@ -119,6 +119,7 @@ components:
       oneOf:
         - $ref: '#/components/schemas/WebviewReady'
         - $ref: '#/components/schemas/LaunchAgent'
+        - $ref: '#/components/schemas/SendAgentMessage'
         - $ref: '#/components/schemas/FocusAgent'
         - $ref: '#/components/schemas/CloseAgent'
         - $ref: '#/components/schemas/SaveAgentSeats'
@@ -668,7 +669,7 @@ components:
           const: webviewReady
 
     LaunchAgent:
-      description: Launch a new Claude agent in a new terminal.
+      description: Launch a new OpenRouter API-backed agent.
       type: object
       additionalProperties: false
       required: [type]
@@ -681,8 +682,21 @@ components:
         bypassPermissions:
           type: boolean
 
+    SendAgentMessage:
+      description: Send a user message to an API-backed agent.
+      type: object
+      additionalProperties: false
+      required: [type, id, content]
+      properties:
+        type:
+          const: sendAgentMessage
+        id:
+          type: integer
+        content:
+          type: string
+
     FocusAgent:
-      description: Focus an agent's terminal.
+      description: Focus an agent or open its message prompt.
       type: object
       additionalProperties: false
       required: [type, id]

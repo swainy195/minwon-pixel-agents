@@ -4,9 +4,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import type { AgentRuntime } from './agentRuntime.js';
 import type { AgentStateStore } from './agentStateStore.js';
-import type { AssetCache, SetHooksEnabledSideEffect } from './clientMessageHandler.js';
+import type { AssetCache } from './clientMessageHandler.js';
 import { SERVER_JSON_DIR, SERVER_JSON_NAME } from './constants.js';
 import { createHttpServer } from './httpServer.js';
 import type { InternalAgentEngine } from './internal/agentEngine.js';
@@ -64,14 +63,12 @@ export class PixelAgentsServer {
    */
   async start(options?: {
     store?: AgentStateStore;
-    runtime?: AgentRuntime;
     internalEngine?: InternalAgentEngine;
     embedded?: boolean;
     host?: string;
     port?: number;
     staticDir?: string;
     assetCache?: AssetCache;
-    onSetHooksEnabled?: SetHooksEnabledSideEffect;
   }): Promise<ServerConfig> {
     // Check if another instance already has a server running
     const existing = this.readServerJson();
@@ -94,12 +91,10 @@ export class PixelAgentsServer {
       port: options?.port,
       token,
       store: store!,
-      runtime: options?.runtime,
       internalEngine: options?.internalEngine,
       staticDir: options?.staticDir,
       assetCache: options?.assetCache,
       onHookEvent: (providerId, event) => this.callback?.(providerId, event),
-      onSetHooksEnabled: options?.onSetHooksEnabled,
     });
 
     this.app = app;

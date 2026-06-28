@@ -5,9 +5,8 @@ import * as crypto from 'crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import Fastify from 'fastify';
 
-import type { AgentRuntime } from './agentRuntime.js';
 import type { AgentStateStore } from './agentStateStore.js';
-import type { AssetCache, SetHooksEnabledSideEffect } from './clientMessageHandler.js';
+import type { AssetCache } from './clientMessageHandler.js';
 import { handleClientMessage } from './clientMessageHandler.js';
 import { HOOK_API_PREFIX, MAX_HOOK_BODY_SIZE } from './constants.js';
 import type { InternalAgentEngine } from './internal/agentEngine.js';
@@ -33,8 +32,6 @@ export interface HttpServerOptions {
   token: string;
   /** AgentStateStore for WebSocket broadcast piping */
   store: AgentStateStore;
-  /** Shared agent lifecycle core (for toggle side effects + standalone restore). Optional in embedded mode. */
-  runtime?: AgentRuntime;
   /** Internal API-driven agent engine. Standalone uses this for + Agent without Claude. */
   internalEngine?: InternalAgentEngine;
   /** Path to SPA dist directory for static serving (standalone only) */
@@ -43,8 +40,6 @@ export interface HttpServerOptions {
   assetCache?: AssetCache;
   /** Callback when a hook event is received */
   onHookEvent?: (providerId: string, event: Record<string, unknown>) => void;
-  /** Invoked when setHooksEnabled is toggled via WebSocket. Standalone installs/uninstalls hooks here. */
-  onSetHooksEnabled?: SetHooksEnabledSideEffect;
 }
 
 /** Result of createHttpServer(). */
@@ -196,10 +191,8 @@ function registerWebSocketRoute(app: FastifyInstance, options: HttpServerOptions
         }
         handleClientMessage(msg, (m) => safeSend(socket, m), {
           store,
-          runtime: options.runtime,
           internalEngine: options.internalEngine,
           cache: options.assetCache ?? null,
-          onSetHooksEnabled: options.onSetHooksEnabled,
         });
       } catch {
         // Malformed JSON, ignore

@@ -4,7 +4,7 @@
     "target": "ES2023",
     "lib": ["ES2023"],
 
-    "ignoreDeprecations": "6.0",
+    "ignoreDeprecations": "5.0",
 
     "module": "ESNext",
     "baseUrl": ".",

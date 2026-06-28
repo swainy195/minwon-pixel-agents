@@ -42,6 +42,32 @@ describe('InternalAgentEngine', () => {
     expect(store.get(agent.id)).toBe(agent);
   });
 
+  it('creates a five-agent OpenRouter team', () => {
+    const store = new AgentStateStore();
+    const engine = new InternalAgentEngine(store, { projectDir: tempHome });
+
+    const agents = engine.createDefaultTeam();
+
+    expect(agents).toHaveLength(5);
+    expect(store.size).toBe(5);
+    expect(agents.map((agent) => agent.providerId)).toEqual([
+      'internal',
+      'internal',
+      'internal',
+      'internal',
+      'internal',
+    ]);
+    expect(agents.map((agent) => agent.agentName)).toEqual([
+      'Coordinator',
+      'Researcher',
+      'Planner',
+      'Implementer',
+      'Reviewer',
+    ]);
+    expect(agents[0].isTeamLead).toBe(true);
+    expect(agents.slice(1).every((agent) => agent.leadAgentId === agents[0].id)).toBe(true);
+  });
+
   it('streams a model response through existing UI broadcasts', async () => {
     const store = new AgentStateStore();
     const broadcasts: Record<string, unknown>[] = [];
